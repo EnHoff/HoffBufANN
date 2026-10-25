@@ -13,8 +13,8 @@ UPDATE_POINTS=1000000
 DISKANN_R="${DISKANN_R:-64}"
 
 # TODO: Configure the dataset and DiskANN-index directories.
-__dataset_root="${SIFT10M_ROOT:-/path/to/datasets/sift10m}"
-__index_root="${SIFT10M_INDEX_DIR:-/path/to/indexes/sift10m}"
+__dataset_root="${SIFT10M_ROOT:-/mydata/datasets/sift10m}"
+__index_root="${SIFT10M_INDEX_DIR:-/mydata/indexes/sift10m}"
 
 # TODO: Configure the .bin input vector files.
 DATA_BIN="${DATA_BIN:-$__dataset_root/base.10M.bin}"

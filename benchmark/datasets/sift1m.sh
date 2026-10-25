@@ -12,8 +12,8 @@ UPDATE_POINTS=100000
 DISKANN_R="${DISKANN_R:-64}"
 
 # TODO: Configure the dataset and DiskANN-index directories.
-__dataset_root="${SIFT1M_ROOT:-/path/to/datasets/sift1m}"
-__index_root="${SIFT1M_INDEX_DIR:-/path/to/indexes/sift1m}"
+__dataset_root="${SIFT1M_ROOT:-/mydata/datasets/sift1m}"
+__index_root="${SIFT1M_INDEX_DIR:-/mydata/indexes/sift1m}"
 
 # TODO: Configure the source vector files.
 DATA_FVECS="${DATA_FVECS:-$__dataset_root/sift_base.fvecs}"
