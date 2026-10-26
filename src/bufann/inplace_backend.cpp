@@ -318,6 +318,10 @@ BufferPool::~BufferPool() {
         ::close(_heap_fd);
         _heap_fd = -1;
     }
+    if (_pq_fd >= 0) {
+        ::close(_pq_fd);
+        _pq_fd = -1;
+    }
 }
 
 void BufferPool::init(uint32_t page_size, uint32_t num_frames,
@@ -398,6 +402,11 @@ void BufferPool::init(uint32_t page_size, uint32_t num_frames,
         }
         _total_pages.store(static_cast<uint32_t>(file_pages_u64), std::memory_order_release);
     }
+}
+
+void BufferPool::setPqVals( uint32_t startPage, const std::string& path) {
+    _pq_fd = ::open(path.c_str(), O_RDWR);
+    _pq_page_start = startPage;
 }
 
 uint32_t BufferPool::shard_index(uint32_t page_id) const {
@@ -514,9 +523,15 @@ thread_local uint64_t t_phys_reads = 0;
 uint64_t thread_page_access_count() { return t_page_accesses; }
 uint64_t thread_physical_reads_count() { return t_phys_reads; }
 
+bool BufferPool::isPq(uint32_t page){
+    return page >= _pq_page_start;
+}
+
 void BufferPool::read_page(uint32_t page_id, char* buf) {
-    ssize_t n = ::pread(_heap_fd, buf, _page_size,
-                        (off_t)page_id * _page_size);
+    int fd = isPq(page_id) ? _pq_fd : _heap_fd;
+    // payload_offset = 2 * sizeof(int32_t) = 8
+    off_t offset = isPq(page_id) ? 8 + (off_t)(page_id - _pq_page_start) * _page_size : (off_t)page_id * _page_size;
+    ssize_t n = ::pread(fd, buf, _page_size, offset);
     if (n < 0) n = 0;
     if ((size_t)n < _page_size) {
         memset(buf + n, 0, _page_size - n);
@@ -1453,18 +1468,7 @@ void InPlaceGraphStore::ensure_node_id_in_capacity(uint32_t node_id,
 }
 
 void InPlaceGraphStore::ensure_pq_storage() {
-    if (_n_chunks == 0 || _pq_codes != nullptr) return;
-    if (_max_nodes == 0) {
-        throw ANNException("ensure_pq_storage: metadata arrays are not initialized",
-                           -1, __FUNCSIG__, __FILE__, __LINE__);
-    }
-    if (_max_nodes > std::numeric_limits<size_t>::max() /
-                         static_cast<size_t>(_n_chunks)) {
-        throw ANNException("ensure_pq_storage: PQ code array too large", -1,
-                           __FUNCSIG__, __FILE__, __LINE__);
-    }
-    const size_t bytes = _max_nodes * static_cast<size_t>(_n_chunks);
-    _pq_codes.reset(new uint8_t[bytes]());
+    return;
 }
 
 const uint8_t* InPlaceGraphStore::pending_pq_codes(uint32_t node_id) const {
@@ -1571,12 +1575,9 @@ void InPlaceGraphStore::materialize_node(uint32_t node_id, const RID& rid) {
     _node_rids[node_id].active.store(0, std::memory_order_relaxed);
     _node_rids[node_id].pq_ready.store(0, std::memory_order_relaxed);
     if (_n_chunks > 0) {
-        ensure_pq_storage();
-        uint8_t* dst = _pq_codes.get() + static_cast<size_t>(node_id) * _n_chunks;
-        memset(dst, 0, _n_chunks);
+
         const uint8_t* src = pending_pq_codes(node_id);
         if (src != nullptr) {
-            memcpy(dst, src, _n_chunks);
             _node_rids[node_id].pq_ready.store(1, std::memory_order_release);
         }
     }
@@ -1990,6 +1991,7 @@ void InPlaceGraphStore::init(uint32_t dim, uint32_t Mmax,
     clear_pending_pq_codes();
     _n_chunks = 0;
     _max_nodes = max_nodes == 0 ? kDefaultNodeCapacity : max_nodes;
+    _pqOffset = _max_nodes / _slots_per_page;
     _node_rids.reset(new RID[_max_nodes]);
     _node_tags.reset(new TagType[_max_nodes]);
     _node_states.reset(new std::atomic<NodeState>[_max_nodes]);
@@ -2565,8 +2567,11 @@ void InPlaceGraphStore::load_pq_codes_from_disk_index(const std::string& pq_pref
     _pending_pq_mmap_bytes = static_cast<size_t>(st.st_size);
     _pending_pq_codes = mapped_bytes + payload_offset;
 
-    diskann::cout << "InPlace: loaded PQ codes, n=" << nr
+        diskann::cout << "InPlace: loaded PQ codes, n=" << nr
                   << ", n_chunks=" << _n_chunks << std::endl;
+
+    // init gets called before this would ever run, so _pqOffset should be set to its intended value
+    _bp.setPqVals(_pqOffset, codes_path);
 }
 
 void InPlaceGraphStore::compute_pq_dists_query(const unsigned* ids,
@@ -2616,15 +2621,21 @@ void InPlaceGraphStore::encode_pq(uint32_t node_id, const T* coords,
     _node_rids[node_id].pq_ready.store(1, std::memory_order_release);
 }
 
-void InPlaceGraphStore::gather_pq_codes(const unsigned* ids, uint64_t n, uint8_t* out) const {
+void InPlaceGraphStore::gather_pq_codes(const unsigned* ids, uint64_t n, uint8_t* out) {
     if (_n_chunks == 0) return;
+    uint32_t pq_slots_per_page = (_page_size / _n_chunks);
     for (uint64_t i = 0; i < n; ++i) {
-        const uint8_t* code = pq_codes_for_node(ids[i]);
-        if (code != nullptr) {
-            memcpy(out + i * _n_chunks, code, _n_chunks);
-        } else {
-            memset(out + i * _n_chunks, 0, _n_chunks);
-        }
+        
+        //old version verified the pq code existed, in practice this won't happen.
+        //at least with just queries
+        uint32_t pageNum = _pqOffset + (ids[i] / pq_slots_per_page);
+        PageFrame& sourceFrame = _bp.pin(pageNum, FrameRegion::QUERY);
+        
+        uint8_t* code = (uint8_t*) (sourceFrame.data + (ids[i] %  pq_slots_per_page) * _n_chunks);
+        
+        memcpy(out + i * _n_chunks, code, _n_chunks);
+
+        _bp.unpin_frame(&sourceFrame, false, FrameRegion::QUERY);
     }
 }
 

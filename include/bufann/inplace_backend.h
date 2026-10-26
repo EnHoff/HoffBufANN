@@ -465,6 +465,8 @@ class BufferPool {
     uint32_t total_pages() const { return _total_pages.load(std::memory_order_acquire); }
     uint32_t pin_count_of(uint32_t page_id) const;
 
+    void setPqVals( uint32_t startPage, const std::string& path);
+
  private:
     struct ResidencySegment;
     struct FrameWaitState {
@@ -527,6 +529,11 @@ class BufferPool {
     std::vector<std::unique_ptr<ShardState>> _shards;
     std::unique_ptr<std::atomic<ResidencySegment*>[]> _resident_page_frames;
     int              _heap_fd     = -1;
+
+    int              _pq_fd       = -1;
+    uint32_t         _pq_page_start = 0;
+    bool isPq(uint32_t page);
+
     // Shared with _heap_fd via use_external_fd(); does not own the fd.
     std::unique_ptr<AlignedFileReader> _aio_reader;
     std::atomic<uint32_t> _total_pages{0};
@@ -571,7 +578,7 @@ class InPlaceGraphStore {
                               FixedChunkPQTable<T>& pq_table);
     // Gather PQ codes for `n` node IDs into caller-supplied flat buffer
     // (must have capacity >= n * n_chunks bytes; missing nodes get zeros).
-    void gather_pq_codes(const unsigned* ids, uint64_t n, uint8_t* out) const;
+    void gather_pq_codes(const unsigned* ids, uint64_t n, uint8_t* out);
     // Raw pointer to the PQ codes of a single node, or nullptr if absent.
     const uint8_t* pq_codes_for_node(uint32_t node_id) const;
     uint32_t n_chunks() const { return _n_chunks; }
@@ -791,6 +798,8 @@ class InPlaceGraphStore {
     uint32_t _page_size   = 0;
     uint32_t _slot_size   = 0;
     uint32_t _slots_per_page = 0;
+
+    uint32_t _pqOffset = 0;
 
     BufferPool     _bp;
     InPlaceIOStats _stats;
