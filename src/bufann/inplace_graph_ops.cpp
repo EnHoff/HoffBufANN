@@ -902,7 +902,7 @@ void graph_inter_insert_immediate(
             target_vec_copy.clear();
             const bool use_pq_dist =
                 store->n_chunks() > 0 && pq_table != nullptr &&
-                store->pq_codes_for_node(target) != nullptr;
+                store->pq_code_ready(target);
             bool needs_prune = false;
 
             {
@@ -1320,14 +1320,14 @@ uint32_t InPlaceGraphStore::repair_deleted_ids_impl(
         if (_n_chunks == 0 || search_scratch.pq_coord_scratch == nullptr ||
             search_scratch.dist_scratch == nullptr ||
             pq_table == nullptr ||
-            pq_codes_for_node(target_id) == nullptr) {
+            !pq_code_ready(target_id)) {
             throw std::runtime_error(
                 "repair_deleted_ids_impl: PQ pruning requested without PQ codes");
         }
         std::vector<unsigned> ready_ids;
         ready_ids.reserve(pool_ids.size());
         for (unsigned id : pool_ids) {
-            if (pq_codes_for_node(id) != nullptr) {
+            if (pq_code_ready(id)) {
                 ready_ids.push_back(id);
             }
         }
@@ -1592,7 +1592,7 @@ uint32_t InPlaceGraphStore::repair_deleted_ids_impl(
             std::vector<float> w_pq_dists(candidate_ids.size());
             {
                 RepairIOPhaseScope io_step5a(g_del_repair_io_stats.step5a_w_fetch);
-                if (pq_codes_for_node(w) == nullptr) continue;
+                if (!pq_code_ready(w)) continue;
                 std::vector<uint8_t> w_pq_scratch(candidate_ids.size() * static_cast<size_t>(_n_chunks));
                 compute_pq_dists_src(w, candidate_ids.data(), w_pq_dists.data(), static_cast<uint32_t>(candidate_ids.size()), w_pq_scratch.data(), *pq_table);
             }
@@ -1602,7 +1602,7 @@ uint32_t InPlaceGraphStore::repair_deleted_ids_impl(
             for (size_t i = 0; i < candidate_ids.size(); ++i) {
                 const uint32_t yid = candidate_ids[i];
                 if (yid == w) continue;
-                if (pq_codes_for_node(yid) == nullptr) continue;
+                if (!pq_code_ready(yid)) continue;
                 w_ranked.emplace_back(w_pq_dists[i], i);
             }
             std::sort(w_ranked.begin(), w_ranked.end());

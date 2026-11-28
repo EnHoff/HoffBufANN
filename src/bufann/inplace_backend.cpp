@@ -457,9 +457,11 @@ BufferPool::ResidencySegment* BufferPool::ensure_residency_segment(uint32_t page
 }
 
 uint32_t BufferPool::lookup_resident_frame(uint32_t page_id) const {
-    ResidencySegment* segment = residency_segment(page_id);
-    if (segment == nullptr) return INVALID_PAGE;
-    return segment->frame_indices[residency_segment_offset(page_id)].load(std::memory_order_acquire);
+    uint32_t entry = translation_array[page_id];
+    if (entry == 0){
+        return INVALID_PAGE;
+    }
+    return entry - 1;
 }
 
 void BufferPool::publish_resident_frame(uint32_t page_id, uint32_t frame_idx) {
@@ -467,14 +469,60 @@ void BufferPool::publish_resident_frame(uint32_t page_id, uint32_t frame_idx) {
     segment->frame_indices[residency_segment_offset(page_id)].store(frame_idx, std::memory_order_release);
 }
 
+
+
+
+static uint32_t lock_entry_group(std::atomic<uint32_t>& counter) {
+    uint32_t REF_COUNT_LOCK_BIT = 0x80000000u;
+    while(true) {
+        uint32_t oldVal = counter.load();
+        if(!(oldVal & REF_COUNT_LOCK_BIT)){
+            if(counter.compare_exchange_weak(oldVal, oldVal | REF_COUNT_LOCK_BIT)){
+                return oldVal;
+            }
+        }
+        _mm_pause();
+    }
+}
+
+bool BufferPool::put_page_in_frame(uint32_t page_id, uint32_t frame_idx) {
+    uint32_t entry_group = page_id / ENTRIES_PER_ENTRY_GROUP;
+    uint32_t count = lock_entry_group(refCounts[entry_group]);
+
+    // sanity check
+    if(translation_array[page_id] != 0){
+        refCounts[entry_group].store(count);
+        return false;
+    }
+
+
+    translation_array[page_id] = frame_idx + 1;
+    refCounts[entry_group].store(count + 1);
+    return true;
+}
+
 void BufferPool::clear_resident_frame(uint32_t page_id, uint32_t frame_idx) {
-    ResidencySegment* segment = residency_segment(page_id);
-    if (segment == nullptr) return;
-    std::atomic<uint32_t>& slot = segment->frame_indices[residency_segment_offset(page_id)];
-    uint32_t expected = frame_idx;
-    slot.compare_exchange_strong(expected, INVALID_PAGE,
-                                 std::memory_order_acq_rel,
-                                 std::memory_order_acquire);
+    
+    uint32_t entry_group = page_id / ENTRIES_PER_ENTRY_GROUP;
+    uint32_t entry_group_refCount = lock_entry_group(refCounts[entry_group]);
+
+    // race condition / sanity check
+    if (translation_array[page_id] != frame_idx + 1) {
+        refCounts[entry_group].store(entry_group_refCount);
+        return;
+    }
+    
+    translation_array[page_id] = 0;
+    entry_group_refCount--;
+
+    void* osPageStart = translation_array + entry_group * ENTRIES_PER_ENTRY_GROUP;
+    
+    if(entry_group_refCount == 0){
+        madvise(osPageStart, ENTRIES_PER_ENTRY_GROUP * sizeof(uint32_t), MADV_DONTNEED);
+        punch_count++;
+    }
+    
+    refCounts[entry_group].store(entry_group_refCount);
 }
 
 PageFrame* BufferPool::try_pin_query_fast(uint32_t page_id) {
@@ -501,6 +549,11 @@ PageFrame* BufferPool::try_pin_query_fast(uint32_t page_id) {
 }
 
 void BufferPool::reset_residency_directory() {
+    if (translation_array == nullptr) {
+        translation_array = (std::atomic<uint32_t>*)mmap(nullptr, TRANSLATION_ARRAY_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        refCounts = (std::atomic<uint32_t>*)mmap(nullptr, HOLE_PUNCH_ARRAY_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    }
+
     if (!_resident_page_frames) {
         _resident_page_frames.reset(new std::atomic<ResidencySegment*>[kMaxResidencySegments]);
         for (uint32_t i = 0; i < kMaxResidencySegments; ++i) {
@@ -540,8 +593,8 @@ void BufferPool::read_page(uint32_t page_id, char* buf) {
 }
 
 void BufferPool::write_page(uint32_t page_id, const char* buf) {
-    ssize_t n = ::pwrite(_heap_fd, buf, _page_size,
-                         (off_t)page_id * _page_size);
+    off_t offset = isPq(page_id) ? 8 + (off_t)(page_id - _pq_page_start) * _page_size : (off_t)page_id * _page_size;
+    ssize_t n = ::pwrite(isPq(page_id) ? _pq_fd : _heap_fd, buf, _page_size, offset);
     (void)n;
 }
 
@@ -584,12 +637,6 @@ uint32_t BufferPool::evict_one(ShardState& shard, FrameRegion preferred,
             _stats->evictions.fetch_add(1);
             if (was_dirty) _stats->dirty_evictions.fetch_add(1);
         }
-        f.page_id.store(INVALID_PAGE, std::memory_order_release);
-        f.generation.fetch_add(1, std::memory_order_acq_rel);
-        f.pin_count.store(0, std::memory_order_release);
-        f.update_pin_count.store(0, std::memory_order_release);
-        f.ref_bit.store(0, std::memory_order_release);
-        store_frame_state(f, FrameState::LOADING);
         if (was_dirty) {
             const auto flush_begin = std::chrono::steady_clock::now();
             write_page(old_page_id, flush_copy.data());
@@ -599,6 +646,14 @@ uint32_t BufferPool::evict_one(ShardState& shard, FrameRegion preferred,
                 _stats->dirty_page_bytes_flushed.fetch_add(_page_size);
             }
         }
+
+        // flush before clearing the frame
+
+        clear_resident_frame(old_page_id, idx);
+        f.page_id.store(INVALID_PAGE, std::memory_order_release);
+        f.generation.fetch_add(1, std::memory_order_acq_rel);
+        f.ref_bit.store(0, std::memory_order_release);
+        store_frame_state(f, FrameState::LOADING);
         return idx;
     };
 
@@ -655,7 +710,6 @@ uint32_t BufferPool::evict_one(ShardState& shard, FrameRegion preferred,
             }
 
             shard.page_table.erase(pid);
-            clear_resident_frame(pid, idx);
             local_scan_ns += elapsed_ns(scan_begin);
             return {idx, pid, false};
         };
@@ -703,9 +757,11 @@ PageFrame& BufferPool::pin(uint32_t page_id, FrameRegion hint) {
         // ---------------------------------------------------------------
         PageFrame* hit_frame = nullptr;
         uint32_t   loading_idx = INVALID_PAGE;
+        bool       wrong_page = false;
 
-        shard.page_table.if_contains(page_id, [&](const auto& kv) {
-            auto& f = _frames[kv.second];
+        uint32_t found_idx = lookup_resident_frame(page_id);
+        if (found_idx != INVALID_PAGE) {
+            auto& f = _frames[found_idx];
             // Optimistic pin: increment first, validate state after.
             // QUERY may read FLUSHING frames once pre-flush writers have drained;
             // UPDATE pins still require READY.
@@ -714,12 +770,9 @@ PageFrame& BufferPool::pin(uint32_t page_id, FrameRegion hint) {
                 f.update_pin_count.fetch_add(1, std::memory_order_acq_rel);
             }
             FrameState st = load_frame_state(f);
-            if (frame_state_allows_pin(f, st, hint) &&
-                f.page_id.load(std::memory_order_acquire) == page_id) {
+            bool same_page = f.page_id.load(std::memory_order_acquire) == page_id;
+            if (frame_state_allows_pin(f, st, hint) && same_page) {
                 f.ref_bit.store(1, std::memory_order_release);
-                if (hint == FrameRegion::QUERY) {
-                    publish_resident_frame(page_id, kv.second);
-                }
                 if (_stats) {
                     if (hint == FrameRegion::QUERY) {
                         record_query_cache_hit();
@@ -734,11 +787,16 @@ PageFrame& BufferPool::pin(uint32_t page_id, FrameRegion hint) {
                     f.update_pin_count.fetch_sub(1, std::memory_order_acq_rel);
                 }
                 f.pin_count.fetch_sub(1, std::memory_order_acq_rel);
-                loading_idx = kv.second;
+                if (same_page && st != FrameState::EVICTING) {
+                    loading_idx = found_idx;
+                } else {
+                    wrong_page = true;
+                }
             }
-        });
+        }
 
         if (hit_frame) return *hit_frame;
+        if (wrong_page) continue;
 
         if (loading_idx != INVALID_PAGE) {
             // Another thread is loading or flushing this frame; wait outside all locks.
@@ -781,30 +839,21 @@ PageFrame& BufferPool::pin(uint32_t page_id, FrameRegion hint) {
         // Step 2: atomically insert into page_table.
         // If another thread beat us to this page_id, release our frame and retry.
         const auto page_table_begin = std::chrono::steady_clock::now();
-        bool we_won = shard.page_table.lazy_emplace_l(page_id,
-            [&](auto& kv) {
-                // Key already exists — another thread is loading page_id.
-                auto& claimed_f = _frames[frame_idx];
-                claimed_f.page_id.store(INVALID_PAGE, std::memory_order_release);
-                store_frame_state(claimed_f, FrameState::FREE);
-                loading_idx = kv.second;
-            },
-            [&](auto&& ctor) {
-                // Key not found — insert our (page_id, frame_idx) entry.
-                ctor(std::piecewise_construct,
-                     std::make_tuple(page_id),
-                     std::make_tuple(frame_idx));
-            });
+        bool we_won = put_page_in_frame(page_id, frame_idx);
         local_page_table_ns += elapsed_ns(page_table_begin);
-        // lazy_emplace_l returns true when key was NOT present (we inserted it).
-        if (!we_won) continue;
+        if (!we_won) {
+            auto& claimed_f = _frames[frame_idx];
+            claimed_f.page_id.store(INVALID_PAGE, std::memory_order_release);
+            store_frame_state(claimed_f, FrameState::FREE);
+            continue;
+        }
 
         // Step 3: set frame metadata — frame is ours (LOADING state, not visible to others yet).
         const auto frame_setup_begin = std::chrono::steady_clock::now();
         auto& f = _frames[frame_idx];
         f.page_id.store(page_id, std::memory_order_release);
-        f.pin_count.store(1, std::memory_order_release);
-        f.update_pin_count.store(hint == FrameRegion::QUERY ? 0u : 1u,
+        f.pin_count.fetch_add(1, std::memory_order_acq_rel);   // add, don't overwrite
+        f.update_pin_count.fetch_add(hint == FrameRegion::QUERY ? 0u : 1u,
                                  std::memory_order_release);
         f.dirty.store(false, std::memory_order_release);
         f.ref_bit.store(1, std::memory_order_release);
@@ -829,9 +878,6 @@ PageFrame& BufferPool::pin(uint32_t page_id, FrameRegion hint) {
             std::lock_guard<std::mutex> wait_lk(_frame_waiters[frame_idx]->mtx);
         }
         _frame_waiters[frame_idx]->cv.notify_all();
-        if (hint == FrameRegion::QUERY) {
-            publish_resident_frame(page_id, frame_idx);
-        }
         if (_stats) {
             _stats->page_fault_total.fetch_add(1, std::memory_order_relaxed);
             _stats->cache_misses.fetch_add(1, std::memory_order_relaxed);
@@ -908,32 +954,44 @@ void BufferPool::pin_batch(const uint32_t* page_ids, PageFrame** out_frames,
         while (true) {
             PageFrame* hit_frame = nullptr;
             uint32_t   loading_idx = INVALID_PAGE;
-            shard.page_table.if_contains(page_id, [&](const auto& kv) {
-                auto& f = _frames[kv.second];
+            bool bad_lookup = false;
+
+            uint32_t lookup_frame_num = lookup_resident_frame(page_id);
+            
+            if (lookup_frame_num != INVALID_PAGE) {
+                auto& f = _frames[lookup_frame_num];
                 f.pin_count.fetch_add(1, std::memory_order_acq_rel);
                 if (hint != FrameRegion::QUERY) {
                     f.update_pin_count.fetch_add(1, std::memory_order_acq_rel);
                 }
                 FrameState st = load_frame_state(f);
-                if (frame_state_allows_pin(f, st, hint) &&
-                    f.page_id.load(std::memory_order_acquire) == page_id) {
+                
+                bool same_page = f.page_id.load(std::memory_order_acquire) == page_id;
+                if (frame_state_allows_pin(f, st, hint) && same_page) {
                     f.ref_bit.store(1, std::memory_order_release);
-                    if (hint == FrameRegion::QUERY) {
-                        publish_resident_frame(page_id, kv.second);
-                    }
                     hit_frame = &f;
                 } else {
                     if (hint != FrameRegion::QUERY) {
                         f.update_pin_count.fetch_sub(1, std::memory_order_acq_rel);
                     }
                     f.pin_count.fetch_sub(1, std::memory_order_acq_rel);
-                    loading_idx = kv.second;
+                    if (same_page && st != FrameState::EVICTING) {
+                        loading_idx = lookup_frame_num;
+                    } else {
+                        bad_lookup = true;
+                    }
                 }
-            });
+            }
+
+            if(bad_lookup){
+                continue;
+            }
+
             if (hit_frame) {
                 entries[u] = Entry{ hit_frame, INVALID_PAGE, K_HIT, false };
                 break;
             }
+
             if (loading_idx != INVALID_PAGE) {
                 // Another thread is loading this page; take a pin and wait later.
                 auto& f = _frames[loading_idx];
@@ -947,23 +1005,22 @@ void BufferPool::pin_batch(const uint32_t* page_ids, PageFrame** out_frames,
             // Slow path: claim a frame, race to insert.
             bool used_eviction = false;
             uint32_t frame_idx = evict_one(shard, hint, &used_eviction);
-            bool we_won = shard.page_table.lazy_emplace_l(page_id,
-                [&](auto& /*kv*/) {
-                    auto& claimed_f = _frames[frame_idx];
-                    claimed_f.page_id.store(INVALID_PAGE, std::memory_order_release);
-                    store_frame_state(claimed_f, FrameState::FREE);
-                },
-                [&](auto&& ctor) {
-                    ctor(std::piecewise_construct,
-                         std::make_tuple(page_id),
-                         std::make_tuple(frame_idx));
-                });
-            if (!we_won) continue;
+            
+
+            bool we_won = put_page_in_frame(page_id, frame_idx);
+            if (!we_won) {
+                auto& claimed_f = _frames[frame_idx];
+                claimed_f.page_id.store(INVALID_PAGE, std::memory_order_release);
+                store_frame_state(claimed_f, FrameState::FREE);
+                continue;
+            }
             auto& f = _frames[frame_idx];
             f.page_id.store(page_id, std::memory_order_release);
-            f.pin_count.store(1, std::memory_order_release);
-            f.update_pin_count.store(hint == FrameRegion::QUERY ? 0u : 1u,
+
+            f.pin_count.fetch_add(1, std::memory_order_acq_rel); 
+            f.update_pin_count.fetch_add(hint == FrameRegion::QUERY ? 0u : 1u,
                                      std::memory_order_release);
+
             f.dirty.store(false, std::memory_order_release);
             f.ref_bit.store(1, std::memory_order_release);
             // State is LOADING (set by evict_one's finish_evict path).
@@ -996,9 +1053,6 @@ void BufferPool::pin_batch(const uint32_t* page_ids, PageFrame** out_frames,
                 std::lock_guard<std::mutex> wait_lk(_frame_waiters[entries[u].frame_idx]->mtx);
             }
             _frame_waiters[entries[u].frame_idx]->cv.notify_all();
-            if (hint == FrameRegion::QUERY) {
-                publish_resident_frame(unique_ids[u], entries[u].frame_idx);
-            }
             ++n_miss;
             if (entries[u].used_eviction) ++n_with_evict;
             else                          ++n_no_evict;
@@ -1083,8 +1137,9 @@ void BufferPool::pin_batch(const uint32_t* page_ids, PageFrame** out_frames,
 PageFrame* BufferPool::try_pin_resident(uint32_t page_id, FrameRegion hint) {
     ShardState& shard = shard_for_page(page_id);
     PageFrame* result = nullptr;
-    shard.page_table.if_contains(page_id, [&](const auto& kv) {
-        auto& f = _frames[kv.second];
+    uint32_t found_idx = lookup_resident_frame(page_id);
+    if (found_idx != INVALID_PAGE) {
+        auto& f = _frames[found_idx];
         f.pin_count.fetch_add(1, std::memory_order_acq_rel);
         if (hint != FrameRegion::QUERY) {
             f.update_pin_count.fetch_add(1, std::memory_order_acq_rel);
@@ -1106,7 +1161,7 @@ PageFrame* BufferPool::try_pin_resident(uint32_t page_id, FrameRegion hint) {
             }
             f.pin_count.fetch_sub(1, std::memory_order_acq_rel);
         }
-    });
+    }
     return result;
 }
 
@@ -1164,7 +1219,6 @@ void BufferPool::discard_frame(PageFrame* frame) {
 
     ShardState& shard = shard_for_page(page_id);
     shard.page_table.erase(page_id);
-    clear_resident_frame(page_id, frame->frame_index);
 
     while (frame->pin_count.load(std::memory_order_acquire) > 0) {
         _mm_pause();
@@ -1176,6 +1230,9 @@ void BufferPool::discard_frame(PageFrame* frame) {
         write_page(page_id, frame->data);
         if (_stats) _stats->pages_flushed.fetch_add(1);
     }
+
+    clear_resident_frame(page_id, frame->frame_index);
+    
     if (_stats) _stats->evictions.fetch_add(1);
 
     frame->page_id.store(INVALID_PAGE, std::memory_order_release);
@@ -1186,17 +1243,19 @@ void BufferPool::discard_frame(PageFrame* frame) {
 
 void BufferPool::unpin(uint32_t page_id, bool dirty, FrameRegion hint) {
     ShardState& shard = shard_for_page(page_id);
-    shard.page_table.if_contains(page_id, [&](const auto& kv) {
-        unpin_frame(&_frames[kv.second], dirty, hint);
-    });
+    uint32_t found_idx = lookup_resident_frame(page_id);
+    if(found_idx != INVALID_PAGE){
+        unpin_frame(&_frames[found_idx], dirty, hint);
+    }
 }
 
 void BufferPool::mark_dirty(uint32_t page_id) {
     ShardState& shard = shard_for_page(page_id);
-    shard.page_table.if_contains(page_id, [&](const auto& kv) {
+    uint32_t found_idx = lookup_resident_frame(page_id);
+    if(found_idx != INVALID_PAGE){
         record_buffer_pool_write();
-        mark_frame_dirty(_frames[kv.second]);
-    });
+        mark_frame_dirty(_frames[found_idx]);
+    }
 }
 
 void BufferPool::record_buffer_pool_write() {
@@ -1226,17 +1285,18 @@ uint32_t BufferPool::flush_dirty_budget(uint32_t max_pages) {
             // Frame is still in FLUSHING state (only we can transition it).
             // Use if_contains to find the frame and CAS FLUSHING → READY.
             ShardState& shard = shard_for_page(flush_entry.first);
-            shard.page_table.if_contains(flush_entry.first, [&](const auto& kv) {
-                auto& f = _frames[kv.second];
+            uint32_t found_idx = lookup_resident_frame(flush_entry.first);
+            if (found_idx != INVALID_PAGE) {
+                auto& f = _frames[found_idx];
                 uint8_t expected = static_cast<uint8_t>(FrameState::FLUSHING);
                 if (f.state.compare_exchange_strong(expected,
                                                     static_cast<uint8_t>(FrameState::READY),
                                                     std::memory_order_acq_rel,
                                                     std::memory_order_relaxed)) {
-                    std::lock_guard<std::mutex> wait_lk(_frame_waiters[kv.second]->mtx);
-                    _frame_waiters[kv.second]->cv.notify_all();
+                    std::lock_guard<std::mutex> wait_lk(_frame_waiters[found_idx]->mtx);
+                    _frame_waiters[found_idx]->cv.notify_all();
                 }
-            });
+            }
         }
         flushed += static_cast<uint32_t>(flushes.size());
         if (max_pages != 0) {
@@ -1272,6 +1332,9 @@ uint32_t BufferPool::grow_heap(uint32_t batch_size) {
                            __FUNCSIG__, __FILE__, __LINE__);
     }
     uint32_t new_total = base + batch_size;
+    if (_pq_fd >= 0 && new_total > _pq_page_start){
+        throw std::runtime_error("grow_heap: graph would overlap the PQ pages");
+    }
     off_t new_size = static_cast<off_t>(new_total) * static_cast<off_t>(_page_size);
     if (::ftruncate(_heap_fd, new_size) != 0) {
         throw ANNException("BufferPool grow_heap ftruncate failed: errno=" +
@@ -1365,17 +1428,18 @@ void BufferPool::bg_flush_loop(float high_wm, float low_wm) {
                 }
                 dirty_count = dirty_page_count();
                 ShardState& shard = shard_for_page(flush_entry.first);
-                shard.page_table.if_contains(flush_entry.first, [&](const auto& kv) {
-                    auto& f = _frames[kv.second];
+                uint32_t found_idx = lookup_resident_frame(flush_entry.first);
+                if (found_idx != INVALID_PAGE) {
+                    auto& f = _frames[found_idx];
                     uint8_t expected = static_cast<uint8_t>(FrameState::FLUSHING);
                     if (f.state.compare_exchange_strong(expected,
                                                         static_cast<uint8_t>(FrameState::READY),
                                                         std::memory_order_acq_rel,
                                                         std::memory_order_relaxed)) {
-                        std::lock_guard<std::mutex> wait_lk(_frame_waiters[kv.second]->mtx);
-                        _frame_waiters[kv.second]->cv.notify_all();
+                        std::lock_guard<std::mutex> wait_lk(_frame_waiters[found_idx]->mtx);
+                        _frame_waiters[found_idx]->cv.notify_all();
                     }
-                });
+                }
             }
         }
     }
@@ -1396,9 +1460,10 @@ void BufferPool::stop_bg_flush() {
 uint32_t BufferPool::pin_count_of(uint32_t page_id) const {
     const ShardState& shard = shard_for_page(page_id);
     uint32_t count = 0;
-    shard.page_table.if_contains(page_id, [&](const auto& kv) {
-        count = _frames[kv.second].pin_count.load(std::memory_order_acquire);
-    });
+    uint32_t found_idx = lookup_resident_frame(page_id);
+    if (found_idx != INVALID_PAGE) {
+        count = _frames[found_idx].pin_count.load(std::memory_order_acquire);
+    }
     return count;
 }
 
@@ -1991,7 +2056,7 @@ void InPlaceGraphStore::init(uint32_t dim, uint32_t Mmax,
     clear_pending_pq_codes();
     _n_chunks = 0;
     _max_nodes = max_nodes == 0 ? kDefaultNodeCapacity : max_nodes;
-    _pqOffset = _max_nodes / _slots_per_page;
+    _pqOffset = _max_nodes / _slots_per_page + 2048;
     _node_rids.reset(new RID[_max_nodes]);
     _node_tags.reset(new TagType[_max_nodes]);
     _node_states.reset(new std::atomic<NodeState>[_max_nodes]);
@@ -2580,12 +2645,7 @@ void InPlaceGraphStore::compute_pq_dists_query(const unsigned* ids,
                                                 float* dists_out) {
     if (_n_chunks == 0) return;
     std::vector<uint8_t> scratch((size_t)n_ids * _n_chunks, 0);
-    for (uint64_t i = 0; i < n_ids; ++i) {
-        const uint8_t* code = pq_codes_for_node(ids[i]);
-        if (code != nullptr) {
-            memcpy(scratch.data() + i * _n_chunks, code, _n_chunks);
-        }
-    }
+    gather_pq_codes(ids, n_ids, scratch.data());
     pq_dist_lookup(scratch.data(), n_ids, _n_chunks, pq_dists_in, dists_out);
 }
 
@@ -2597,17 +2657,13 @@ void InPlaceGraphStore::compute_pq_dists_src(uint32_t src,
                                              uint8_t* scratch,
                                              FixedChunkPQTable<T>& pq_table) {
     if (_n_chunks == 0) return;
-    const uint8_t* src_ptr = pq_codes_for_node(src);
-    if (src_ptr == nullptr) return;
-    for (uint32_t i = 0; i < count; ++i) {
-        const uint8_t* code = pq_codes_for_node(ids[i]);
-        if (code != nullptr) {
-            memcpy(scratch + i * _n_chunks, code, _n_chunks);
-        } else {
-            memset(scratch + i * _n_chunks, 0, _n_chunks);
-        }
-    }
-    pq_table.compute_distances(src_ptr, scratch, dists_out, count);
+    if (!pq_code_ready(src)) return;
+
+    std::vector<uint8_t> src_code(_n_chunks, 0);
+
+    gather_pq_codes(&src, 1, src_code.data());
+    gather_pq_codes(ids, count, scratch);
+    pq_table.compute_distances(src_code.data(), scratch, dists_out, count);
 }
 
 template<typename T>
@@ -2616,8 +2672,17 @@ void InPlaceGraphStore::encode_pq(uint32_t node_id, const T* coords,
     if (_n_chunks == 0) return;
     if (!node_present(node_id)) return;
     ensure_pq_storage();
-    uint8_t* codes = _pq_codes.get() + static_cast<size_t>(node_id) * _n_chunks;
-    pq_table.deflate_vec(coords, codes);
+    
+    uint32_t pq_slots_per_page = _page_size / _n_chunks;
+    uint32_t pageNum = _pqOffset + (node_id / pq_slots_per_page);
+
+    PageFrame& destFrame = _bp.pin(pageNum, FrameRegion::UPDATE);
+    uint8_t* dest = (uint8_t*) (destFrame.data + (node_id % pq_slots_per_page) * _n_chunks);
+
+    pq_table.deflate_vec(coords, dest);
+    
+    _bp.unpin_frame(&destFrame, true, FrameRegion::UPDATE);
+
     _node_rids[node_id].pq_ready.store(1, std::memory_order_release);
 }
 
@@ -2626,25 +2691,32 @@ void InPlaceGraphStore::gather_pq_codes(const unsigned* ids, uint64_t n, uint8_t
     uint32_t pq_slots_per_page = (_page_size / _n_chunks);
     for (uint64_t i = 0; i < n; ++i) {
         
-        //old version verified the pq code existed, in practice this won't happen.
-        //at least with just queries
-        uint32_t pageNum = _pqOffset + (ids[i] / pq_slots_per_page);
-        PageFrame& sourceFrame = _bp.pin(pageNum, FrameRegion::QUERY);
-        
-        uint8_t* code = (uint8_t*) (sourceFrame.data + (ids[i] %  pq_slots_per_page) * _n_chunks);
-        
-        memcpy(out + i * _n_chunks, code, _n_chunks);
-
-        _bp.unpin_frame(&sourceFrame, false, FrameRegion::QUERY);
+        if (!pq_code_ready(ids[i])){
+            memset(out + i * _n_chunks, 0, _n_chunks);
+        }
+        else{
+            uint32_t pageNum = _pqOffset + (ids[i] / pq_slots_per_page);
+            PageFrame& sourceFrame = _bp.pin(pageNum, FrameRegion::QUERY);
+            
+            uint8_t* code = (uint8_t*) (sourceFrame.data + (ids[i] %  pq_slots_per_page) * _n_chunks);
+            
+            memcpy(out + i * _n_chunks, code, _n_chunks);
+    
+            _bp.unpin_frame(&sourceFrame, false, FrameRegion::QUERY);
+        }
     }
 }
 
 const uint8_t* InPlaceGraphStore::pq_codes_for_node(uint32_t node_id) const {
-    if (node_present(node_id) && _pq_codes != nullptr &&
-        _node_rids[node_id].pq_ready.load(std::memory_order_acquire) != 0) {
-        return _pq_codes.get() + static_cast<size_t>(node_id) * _n_chunks;
+    
+}
+
+
+bool InPlaceGraphStore::pq_code_ready(uint32_t node_id) const {
+    if(node_present(node_id) && _node_rids[node_id].pq_ready.load(std::memory_order_acquire) != 0){
+        return true;
     }
-    return pending_pq_codes(node_id);
+    return false;
 }
 
 uint32_t InPlaceGraphStore::dirty_page_count() const {

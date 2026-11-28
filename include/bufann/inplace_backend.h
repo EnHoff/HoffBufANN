@@ -44,6 +44,9 @@ static constexpr uint32_t INVALID_NODE = 0xFFFFFFFFu;
 using TagType = uint32_t;
 static constexpr TagType INVALID_TAG = 0xFFFFFFFFu;
 static constexpr uint64_t LIVE_DELETE_GENERATION = std::numeric_limits<uint64_t>::max();
+static constexpr uint32_t ENTRIES_PER_ENTRY_GROUP = 4096 / sizeof(std::atomic<uint32_t>);
+static const size_t TRANSLATION_ARRAY_SIZE  = (1ull << 32) * sizeof(uint32_t);
+static const size_t HOLE_PUNCH_ARRAY_SIZE = TRANSLATION_ARRAY_SIZE / ENTRIES_PER_ENTRY_GROUP;
 
 uint64_t thread_page_access_count();
 uint64_t thread_physical_reads_count();
@@ -505,6 +508,7 @@ class BufferPool {
     ResidencySegment* residency_segment(uint32_t page_id) const;
     ResidencySegment* ensure_residency_segment(uint32_t page_id);
     uint32_t lookup_resident_frame(uint32_t page_id) const;
+    bool put_page_in_frame(uint32_t page_id, uint32_t frame_idx);
     void publish_resident_frame(uint32_t page_id, uint32_t frame_idx);
     void clear_resident_frame(uint32_t page_id, uint32_t frame_idx);
     PageFrame* try_pin_query_fast(uint32_t page_id);
@@ -528,6 +532,12 @@ class BufferPool {
     std::vector<std::unique_ptr<FrameWaitState>> _frame_waiters;
     std::vector<std::unique_ptr<ShardState>> _shards;
     std::unique_ptr<std::atomic<ResidencySegment*>[]> _resident_page_frames;
+
+    std::atomic<uint32_t>* translation_array = nullptr;
+    // hole punching array
+    std::atomic<uint32_t>* refCounts = nullptr;
+    std::atomic<uint64_t> punch_count{0};
+
     int              _heap_fd     = -1;
 
     int              _pq_fd       = -1;
@@ -581,6 +591,7 @@ class InPlaceGraphStore {
     void gather_pq_codes(const unsigned* ids, uint64_t n, uint8_t* out);
     // Raw pointer to the PQ codes of a single node, or nullptr if absent.
     const uint8_t* pq_codes_for_node(uint32_t node_id) const;
+    bool pq_code_ready(uint32_t node_id) const;
     uint32_t n_chunks() const { return _n_chunks; }
 
     // Frame-level pin/unpin with guard-based node access
