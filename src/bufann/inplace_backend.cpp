@@ -407,6 +407,10 @@ void BufferPool::init(uint32_t page_size, uint32_t num_frames,
 void BufferPool::setPqVals( uint32_t startPage, const std::string& path) {
     _pq_fd = ::open(path.c_str(), O_RDWR);
     _pq_page_start = startPage;
+
+    LinuxAlignedFileReader* pq_reader = new LinuxAlignedFileReader();
+    pq_reader->use_external_fd(_pq_fd);
+    _pq_aio_reader.reset(pq_reader);
 }
 
 uint32_t BufferPool::shard_index(uint32_t page_id) const {
@@ -708,6 +712,10 @@ uint32_t BufferPool::evict_one(ShardState& shard, FrameRegion preferred,
                                                  std::memory_order_relaxed)) {
                 return {INVALID_PAGE, INVALID_PAGE, false};
             }
+            if (f.pin_count.load(std::memory_order_acquire) > 0) {
+                store_frame_state(f, FrameState::READY);
+                return {INVALID_PAGE, INVALID_PAGE, false};
+            }
 
             shard.page_table.erase(pid);
             local_scan_ns += elapsed_ns(scan_begin);
@@ -946,6 +954,7 @@ void BufferPool::pin_batch(const uint32_t* page_ids, PageFrame** out_frames,
     Entry entries[kPinBatchMax];
     std::vector<AlignedRead> reqs;
     reqs.reserve(n_unique);
+    std::vector<AlignedRead> pq_reqs;
 
     // --- Step B: per-unique classification (one pin per unique frame) ---
     for (size_t u = 0; u < n_unique; ++u) {
@@ -1025,11 +1034,19 @@ void BufferPool::pin_batch(const uint32_t* page_ids, PageFrame** out_frames,
             f.ref_bit.store(1, std::memory_order_release);
             // State is LOADING (set by evict_one's finish_evict path).
             entries[u] = Entry{ &f, frame_idx, K_MISS_OURS, used_eviction };
-            reqs.push_back(AlignedRead{
-                static_cast<uint64_t>(page_id) * static_cast<uint64_t>(_page_size),
-                static_cast<uint64_t>(_page_size),
-                f.data
-            });
+            if (isPq(page_id)) {
+                pq_reqs.push_back(AlignedRead{
+                    static_cast<uint64_t>(page_id - _pq_page_start) * static_cast<uint64_t>(_page_size) + 8,
+                    static_cast<uint64_t>(_page_size),
+                    f.data
+                });
+            } else {
+                reqs.push_back(AlignedRead{
+                    static_cast<uint64_t>(page_id) * static_cast<uint64_t>(_page_size),
+                    static_cast<uint64_t>(_page_size),
+                    f.data
+                });
+            }
             break;
         }
     }
@@ -1037,9 +1054,10 @@ void BufferPool::pin_batch(const uint32_t* page_ids, PageFrame** out_frames,
     // --- Step C: batched libaio read for MISS_OURS ---
     uint64_t n_miss = 0, n_with_evict = 0, n_no_evict = 0;
     uint64_t batch_ns = 0;
-    if (!reqs.empty()) {
+    if (!reqs.empty() || !pq_reqs.empty()) {
         const auto io_begin = std::chrono::high_resolution_clock::now();
-        _aio_reader->read(reqs, ctx);
+        if (!reqs.empty()) _aio_reader->read(reqs, ctx);
+        if (!pq_reqs.empty()) _pq_aio_reader->read(pq_reqs, ctx);
         const auto io_end = std::chrono::high_resolution_clock::now();
         batch_ns = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(io_end - io_begin).count());
@@ -2689,20 +2707,37 @@ void InPlaceGraphStore::encode_pq(uint32_t node_id, const T* coords,
 void InPlaceGraphStore::gather_pq_codes(const unsigned* ids, uint64_t n, uint8_t* out) {
     if (_n_chunks == 0) return;
     uint32_t pq_slots_per_page = (_page_size / _n_chunks);
-    for (uint64_t i = 0; i < n; ++i) {
-        
-        if (!pq_code_ready(ids[i])){
-            memset(out + i * _n_chunks, 0, _n_chunks);
+
+    uint32_t kPinBatchMax = 256;
+    uint32_t prefetch_pids[kPinBatchMax];
+    PageFrame* frames[kPinBatchMax];
+    uint64_t decompress[kPinBatchMax];
+
+    for (uint64_t i = 0; i < n; i += kPinBatchMax) {
+        uint64_t end = std::min(n, i + kPinBatchMax);
+
+        uint32_t prefetch_count = 0;
+        for (uint64_t j = i; j < end; j++){
+            if(!pq_code_ready(ids[j])){
+                memset(out + j * _n_chunks, 0, _n_chunks);
+                continue;
+            }
+            prefetch_pids[prefetch_count] = _pqOffset + (ids[j] / pq_slots_per_page);
+            decompress[prefetch_count] = j;
+            prefetch_count++;
         }
-        else{
-            uint32_t pageNum = _pqOffset + (ids[i] / pq_slots_per_page);
-            PageFrame& sourceFrame = _bp.pin(pageNum, FrameRegion::QUERY);
-            
-            uint8_t* code = (uint8_t*) (sourceFrame.data + (ids[i] %  pq_slots_per_page) * _n_chunks);
-            
-            memcpy(out + i * _n_chunks, code, _n_chunks);
-    
-            _bp.unpin_frame(&sourceFrame, false, FrameRegion::QUERY);
+
+        if(prefetch_count == 0){
+            continue;
+        }
+
+        _bp.pin_batch(prefetch_pids, frames, prefetch_count, FrameRegion::QUERY);
+
+        for (uint32_t k = 0; k < prefetch_count; k++) {
+            uint32_t redirect = decompress[k];
+            uint8_t* code = (uint8_t*) (frames[k]->data + (ids[redirect] % pq_slots_per_page) * _n_chunks);
+            memcpy(out + redirect * _n_chunks, code, _n_chunks);
+            _bp.unpin_frame(frames[k], false, FrameRegion::QUERY);
         }
     }
 }

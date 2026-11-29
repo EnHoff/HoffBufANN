@@ -546,6 +546,7 @@ class BufferPool {
 
     // Shared with _heap_fd via use_external_fd(); does not own the fd.
     std::unique_ptr<AlignedFileReader> _aio_reader;
+    std::unique_ptr<AlignedFileReader> _pq_aio_reader;
     std::atomic<uint32_t> _total_pages{0};
     uint32_t         _num_shards = 1;
     uint32_t         _flush_budget_pages_per_cycle = 32;
